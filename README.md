@@ -40,6 +40,24 @@ mkdir -p /tmp/kguard-sandbox
 kguard --mock-root /tmp/kguard-sandbox
 ```
 
+### Arch Linux Package (`makepkg`)
+
+Build and install as a `pacman`-tracked package from source:
+
+```bash
+git clone https://github.com/raidon-btw/kguard.git
+cd kguard/packaging/arch/kguard
+makepkg -si
+```
+
+Or install the prebuilt `x86_64` release binary without a Rust toolchain:
+
+```bash
+git clone https://github.com/raidon-btw/kguard.git
+cd kguard/packaging/arch/kguard-bin
+makepkg -si
+```
+
 ## Keybindings
 
 | Key | Action |

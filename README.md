@@ -1,5 +1,7 @@
 # kguard
 
+[![CI](https://github.com/raidon-btw/kguard/actions/workflows/ci.yml/badge.svg)](https://github.com/raidon-btw/kguard/actions/workflows/ci.yml)
+
 `kguard` is a terminal utility for Arch Linux systems running multiple kernels (for example `linux`, `linux-lts`, and `linux-zen`) alongside out-of-tree DKMS modules such as `nvidia-580xx-dkms`.
 
 ![kguard TUI](docs/screenshot.png)

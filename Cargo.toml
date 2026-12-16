@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/libkguard",
+    "crates/kguard-tui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+authors = ["raidon-btw"]
+
+[workspace.dependencies]
+libkguard = { path = "crates/libkguard" }
+thiserror = "2"
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+regex-lite = "0.1"
+rustix = { version = "0.38", features = ["pty", "termios", "process", "fs", "stdio"] }
+ratatui = "0.29"
+crossterm = "0.28"
+tempfile = "3"

@@ -1,6 +1,7 @@
 //! Configurable system and `/tmp` sandbox directory paths (`KguardConfig`).
 
 use std::env;
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -17,6 +18,16 @@ pub enum PrivilegeMode {
     DirectMock { sandbox_root: PathBuf },
 }
 
+/// Optional user overrides loaded from `$XDG_CONFIG_HOME/kguard/config.toml`
+/// (or `~/.config/kguard/config.toml`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UserFileConfig {
+    pub boot_dir: Option<PathBuf>,
+    pub backup_dir: Option<PathBuf>,
+    pub max_backups: Option<usize>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KguardConfig {
     pub modules_dir: PathBuf,
@@ -24,6 +35,7 @@ pub struct KguardConfig {
     pub usr_src_dir: PathBuf,
     pub boot_dir: PathBuf,
     pub backup_dir: PathBuf,
+    pub max_backups: Option<usize>,
     pub pacman_db_dir: PathBuf,
     pub osrelease_path: PathBuf,
     pub mounts_path: PathBuf,
@@ -34,7 +46,7 @@ pub struct KguardConfig {
 }
 
 impl KguardConfig {
-    /// Returns default paths for a standard Arch Linux installation.
+    /// Returns built-in default paths for a standard Arch Linux installation.
     pub fn system_default() -> Self {
         let backup_dir = default_user_backup_dir();
         Self {
@@ -43,6 +55,7 @@ impl KguardConfig {
             usr_src_dir: PathBuf::from("/usr/src"),
             boot_dir: PathBuf::from("/boot"),
             backup_dir,
+            max_backups: None,
             pacman_db_dir: PathBuf::from("/var/lib/pacman"),
             osrelease_path: PathBuf::from("/proc/sys/kernel/osrelease"),
             mounts_path: PathBuf::from("/proc/mounts"),
@@ -53,10 +66,86 @@ impl KguardConfig {
         }
     }
 
+    /// Resolves `$XDG_CONFIG_HOME/kguard/config.toml` (falling back to `~/.config/kguard/config.toml`).
+    pub fn default_config_file_path() -> Option<PathBuf> {
+        resolve_user_config_path(
+            env::var_os("XDG_CONFIG_HOME").as_deref(),
+            env::var_os("HOME").as_deref(),
+        )
+    }
+
+    /// Loads [`Self::system_default()`] and applies overrides from the user's XDG `config.toml`
+    /// if the file exists. Missing config files silently return default settings.
+    pub fn load_system_default() -> Result<Self> {
+        match Self::default_config_file_path() {
+            Some(path) => Self::load_from_file(path),
+            None => Ok(Self::system_default()),
+        }
+    }
+
+    /// Loads [`Self::system_default()`] overlaid with TOML settings from `path`.
+    /// If `path` does not exist, returns [`Self::system_default()`] without error.
+    pub fn load_from_file(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let mut cfg = Self::system_default();
+
+        let raw = match fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(cfg),
+            Err(err) => {
+                return Err(KguardError::io(
+                    format!("failed to read config file {}", path.display()),
+                    err,
+                ));
+            }
+        };
+
+        let overrides: UserFileConfig = toml::from_str(&raw).map_err(|e| {
+            KguardError::ParseError(format!("invalid config file ({}): {e}", path.display()))
+        })?;
+
+        let home_env = env::var_os("HOME");
+        cfg.apply_user_overrides(overrides, home_env.as_deref())?;
+        Ok(cfg)
+    }
+
+    fn apply_user_overrides(
+        &mut self,
+        overrides: UserFileConfig,
+        home_dir: Option<&OsStr>,
+    ) -> Result<()> {
+        if let Some(raw_boot) = overrides.boot_dir {
+            let expanded = expand_tilde_path(&raw_boot, home_dir);
+            if expanded.as_os_str().is_empty() || !expanded.is_absolute() {
+                return Err(KguardError::ParseError(format!(
+                    "boot_dir in config.toml must be an absolute path, got `{}`",
+                    raw_boot.display()
+                )));
+            }
+            self.boot_dir = normalize_lexical_path(&expanded);
+        }
+
+        if let Some(raw_backup) = overrides.backup_dir {
+            let expanded = expand_tilde_path(&raw_backup, home_dir);
+            if expanded.as_os_str().is_empty() || !expanded.is_absolute() {
+                return Err(KguardError::ParseError(format!(
+                    "backup_dir in config.toml must be an absolute path, got `{}`",
+                    raw_backup.display()
+                )));
+            }
+            self.backup_dir = normalize_lexical_path(&expanded);
+        }
+
+        if overrides.max_backups.is_some() {
+            self.max_backups = overrides.max_backups;
+        }
+
+        Ok(())
+    }
+
     /// Creates an isolated mock configuration rooted under a subdirectory of `/tmp`.
     ///
-    /// Returns [`KguardError::InvalidMockRoot`] if `root` is not a strict child of `/tmp`
-    /// or resolves outside `/tmp` via symlinks.
+    /// Ignores user `config.toml` files so `/tmp` sandboxes remain deterministic.
     pub fn mock_in_tmp(root: impl AsRef<Path>) -> Result<Self> {
         let validated_root = validate_tmp_sandbox_root(root.as_ref())?;
 
@@ -66,6 +155,7 @@ impl KguardConfig {
             usr_src_dir: validated_root.join("usr/src"),
             boot_dir: validated_root.join("boot"),
             backup_dir: validated_root.join("var/cache/kguard/backups"),
+            max_backups: None,
             pacman_db_dir: validated_root.join("var/lib/pacman"),
             osrelease_path: validated_root.join("proc/sys/kernel/osrelease"),
             mounts_path: validated_root.join("proc/mounts"),
@@ -78,14 +168,15 @@ impl KguardConfig {
         })
     }
 
-    /// Checks `mounts_path` (`/proc/mounts`) to determine whether `boot_dir` is backed
-    /// by a FAT family filesystem (`vfat`, `msdos`, `fat`, or `exfat`).
+    /// Checks `mounts_path` (`/proc/mounts`) to determine whether `boot_dir` (e.g. `/boot` or `/efi`)
+    /// is backed by a FAT family filesystem (`vfat`, `msdos`, `fat`, or `exfat`).
     pub fn is_boot_fat32(&self) -> bool {
         let Ok(contents) = fs::read_to_string(&self.mounts_path) else {
             return false;
         };
-        let normalized_boot = normalize_lexical_path(&self.boot_dir);
-        detect_fat_filesystem_for_path(&contents, &normalized_boot)
+        let target_boot = resolve_effective_path(&self.boot_dir)
+            .unwrap_or_else(|_| normalize_lexical_path(&self.boot_dir));
+        detect_fat_filesystem_for_path(&contents, &target_boot)
     }
 }
 
@@ -93,6 +184,28 @@ impl Default for KguardConfig {
     fn default() -> Self {
         Self::system_default()
     }
+}
+
+pub(crate) fn resolve_user_config_path(
+    xdg_config_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Option<PathBuf> {
+    if let Some(xdg) = xdg_config_home.filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(xdg).join("kguard/config.toml"));
+    }
+    if let Some(h) = home.filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(h).join(".config/kguard/config.toml"));
+    }
+    None
+}
+
+fn expand_tilde_path(path: &Path, home_dir: Option<&OsStr>) -> PathBuf {
+    if let Ok(stripped) = path.strip_prefix("~") {
+        if let Some(home) = home_dir.filter(|v| !v.is_empty()) {
+            return PathBuf::from(home).join(stripped);
+        }
+    }
+    path.to_path_buf()
 }
 
 fn default_user_backup_dir() -> PathBuf {
@@ -294,6 +407,7 @@ fn unescape_mount_path(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::privilege::{SafetyGuard, WriteIntent};
     use std::os::unix::fs::symlink;
 
     fn make_tmp_dir() -> tempfile::TempDir {
@@ -308,6 +422,7 @@ mod tests {
         let tmp = make_tmp_dir();
         let cfg = KguardConfig::mock_in_tmp(tmp.path()).expect("valid /tmp directory must pass");
         assert!(cfg.boot_dir.starts_with("/tmp"));
+        assert_eq!(cfg.max_backups, None);
         assert!(matches!(
             cfg.privilege_mode,
             PrivilegeMode::DirectMock { .. }
@@ -364,5 +479,109 @@ mod tests {
         let ext4_mounts = format!("/dev/nvme0n1p1 {boot_str} ext4 rw,relatime 0 0\n");
         fs::write(&cfg.mounts_path, ext4_mounts).unwrap();
         assert!(!cfg.is_boot_fat32());
+    }
+
+    #[test]
+    fn load_from_file_returns_defaults_when_file_is_missing() {
+        let tmp = make_tmp_dir();
+        let missing = tmp.path().join("nonexistent-config.toml");
+        let cfg = KguardConfig::load_from_file(&missing).expect("missing file should use defaults");
+        assert_eq!(cfg, KguardConfig::system_default());
+        assert_eq!(cfg.max_backups, None);
+    }
+
+    #[test]
+    fn load_from_file_parses_valid_toml_and_rejects_unknown_or_relative_fields() {
+        let tmp = make_tmp_dir();
+        let cfg_path = tmp.path().join("config.toml");
+        let custom_backup = tmp.path().join("custom-backups");
+
+        fs::write(
+            &cfg_path,
+            format!(
+                "boot_dir = \"/efi\"\n\
+                 backup_dir = \"{}\"\n\
+                 max_backups = 5\n",
+                custom_backup.display()
+            ),
+        )
+        .unwrap();
+
+        let loaded = KguardConfig::load_from_file(&cfg_path).expect("valid config.toml must load");
+        assert_eq!(loaded.boot_dir, PathBuf::from("/efi"));
+        assert_eq!(loaded.backup_dir, custom_backup);
+        assert_eq!(loaded.max_backups, Some(5));
+
+        // Unknown fields must fail (`#[serde(deny_unknown_fields)]`)
+        let unknown_field_path = tmp.path().join("unknown.toml");
+        fs::write(&unknown_field_path, "max_backups = 3\nextra_flag = true\n").unwrap();
+        assert!(matches!(
+            KguardConfig::load_from_file(&unknown_field_path),
+            Err(KguardError::ParseError(_))
+        ));
+
+        // Relative paths must fail
+        let relative_path = tmp.path().join("relative.toml");
+        fs::write(&relative_path, "boot_dir = \"relative/boot\"\n").unwrap();
+        assert!(matches!(
+            KguardConfig::load_from_file(&relative_path),
+            Err(KguardError::ParseError(_))
+        ));
+
+        // XDG vs HOME config resolution helper
+        assert_eq!(
+            resolve_user_config_path(Some(OsStr::new("/custom/xdg")), Some(OsStr::new("/home/u"))),
+            Some(PathBuf::from("/custom/xdg/kguard/config.toml"))
+        );
+        assert_eq!(
+            resolve_user_config_path(Some(OsStr::new("")), Some(OsStr::new("/home/u"))),
+            Some(PathBuf::from("/home/u/.config/kguard/config.toml"))
+        );
+    }
+
+    #[test]
+    fn custom_efi_boot_dir_works_with_is_boot_fat32_and_safety_guard() {
+        let tmp = make_tmp_dir();
+        let mounts_file = tmp.path().join("mounts");
+        fs::write(
+            &mounts_file,
+            "/dev/nvme0n1p2 / ext4 rw,relatime 0 0\n\
+             /dev/nvme0n1p3 /boot ext4 rw,relatime 0 0\n\
+             /dev/nvme0n1p1 /efi vfat rw,fmask=0077,dmask=0077 0 0\n",
+        )
+        .unwrap();
+
+        let cfg_path = tmp.path().join("efi-config.toml");
+        fs::write(&cfg_path, "boot_dir = \"/efi\"\n").unwrap();
+
+        let mut cfg = KguardConfig::load_from_file(&cfg_path).unwrap();
+        cfg.mounts_path = mounts_file;
+
+        assert_eq!(cfg.boot_dir, PathBuf::from("/efi"));
+        assert!(cfg.is_boot_fat32());
+
+        // Restore to configured `/efi` is permitted in Pkexec mode
+        assert!(SafetyGuard::assert_writable(
+            &cfg,
+            Path::new("/efi"),
+            WriteIntent::BootRestoreTarget
+        )
+        .is_ok());
+
+        // Restoring to `/boot` when `boot_dir = "/efi"` must be rejected
+        assert!(matches!(
+            SafetyGuard::assert_writable(&cfg, Path::new("/boot"), WriteIntent::BootRestoreTarget),
+            Err(KguardError::ForbiddenSystemPath { .. })
+        ));
+
+        // Writing backup archives inside `/efi` must always be rejected
+        assert!(matches!(
+            SafetyGuard::assert_writable(
+                &cfg,
+                Path::new("/efi/kguard-backups"),
+                WriteIntent::BackupStore
+            ),
+            Err(KguardError::ForbiddenSystemPath { .. })
+        ));
     }
 }

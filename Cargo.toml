@@ -17,6 +17,7 @@ thiserror = "2"
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+toml = "0.8"
 sha2 = "0.10"
 regex-lite = "0.1"
 rustix = { version = "0.38", features = ["pty", "termios", "process", "fs", "stdio"] }

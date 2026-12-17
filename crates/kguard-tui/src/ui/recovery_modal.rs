@@ -135,7 +135,7 @@ fn render_backups_panel(frame: &mut Frame<'_>, area: Rect, app: &App) {
 
     let block = Block::default()
         .title(if focused {
-            " /boot Backups [FOCUSED — j/k, R:Restore, v:Verify] "
+            " /boot Backups [R:Restore v:Verify d:Delete] "
         } else {
             " /boot Backups "
         })
@@ -379,6 +379,39 @@ pub fn render_active_modal(frame: &mut Frame<'_>, full_area: Rect, app: &App) {
                 popup,
             );
         }
+        ModalState::ConfirmDeleteBackup { backup_id } => {
+            let popup = centered_rect(64, 9, full_area);
+            frame.render_widget(Clear, popup);
+
+            let block = Block::default()
+                .title(" [d] Delete /boot Backup ")
+                .borders(Borders::ALL)
+                .border_style(
+                    Style::default()
+                        .fg(Color::LightRed)
+                        .add_modifier(Modifier::BOLD),
+                );
+
+            let lines = vec![
+                Line::from(""),
+                Line::from(format!(" Selected Snapshot: {backup_id}")),
+                Line::from(" Permanently delete this /boot archive and manifest?"),
+                Line::from(""),
+                Line::from(Span::styled(
+                    " [Enter / Y] Delete   [Esc / N] Cancel",
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                )),
+            ];
+
+            frame.render_widget(
+                Paragraph::new(lines)
+                    .block(block)
+                    .wrap(Wrap { trim: false }),
+                popup,
+            );
+        }
         ModalState::ConfirmBackup => {
             let popup = centered_rect(60, 8, full_area);
             frame.render_widget(Clear, popup);
@@ -440,7 +473,7 @@ pub fn render_active_modal(frame: &mut Frame<'_>, full_area: Rect, app: &App) {
             frame.render_widget(Paragraph::new(lines).block(block), popup);
         }
         ModalState::Help => {
-            let popup = centered_rect(68, 14, full_area);
+            let popup = centered_rect(68, 15, full_area);
             frame.render_widget(Clear, popup);
 
             let block = Block::default()
@@ -461,6 +494,7 @@ pub fn render_active_modal(frame: &mut Frame<'_>, full_area: Rect, app: &App) {
                 Line::from(" u                : Start guarded update (backup + PTY pacman -Syu)"),
                 Line::from(" R                : Restore selected /boot backup (SHA-256 checked)"),
                 Line::from(" v                : Verify SHA-256 digest of selected /boot backup"),
+                Line::from(" d (in Backups)   : Delete selected /boot backup snapshot"),
                 Line::from(" f                : Toggle auto-scroll in live log pane"),
                 Line::from(" q / Esc          : Close dialog or quit application"),
             ];

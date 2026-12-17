@@ -5,9 +5,9 @@ use std::sync::mpsc::Receiver;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use libkguard::{
-    create_boot_backup, list_backups, restore_boot_backup, run_system_audit, verify_backup,
-    AuditReport, BackupManifest, ConfirmLocale, DkmsFailureReport, KguardConfig, PacmanPhase,
-    PtyDimensions, PtySession, StreamEvent,
+    create_boot_backup, delete_backup, list_backups, restore_boot_backup, run_system_audit,
+    verify_backup, AuditReport, BackupManifest, ConfirmLocale, DkmsFailureReport, KguardConfig,
+    PacmanPhase, PtyDimensions, PtySession, StreamEvent,
 };
 
 use crate::terminal_guard::{NoopSuspend, TerminalSuspend};
@@ -84,6 +84,9 @@ pub enum ModalState {
         entry_count: usize,
         fat32_target: bool,
         integrity_result: std::result::Result<(), String>,
+    },
+    ConfirmDeleteBackup {
+        backup_id: String,
     },
     PtyConfirmation {
         prompt: String,
@@ -465,6 +468,14 @@ impl App {
             KeyCode::Char('v') => {
                 self.verify_selected_backup_action();
             }
+            KeyCode::Char('d') if self.focus == FocusPane::Backups => {
+                if self.update_status.is_running() {
+                    self.status_message =
+                        "Cannot delete backups while an update is running.".to_string();
+                } else {
+                    self.open_delete_backup_modal();
+                }
+            }
             KeyCode::Char('f') if self.focus == FocusPane::Logs => {
                 self.log_auto_scroll = !self.log_auto_scroll;
                 self.status_message = format!(
@@ -530,6 +541,24 @@ impl App {
                 KeyCode::Esc | KeyCode::Char('n' | 'N' | 'h' | 'H') => {
                     self.modal = ModalState::None;
                     self.status_message = "Restore cancelled.".to_string();
+                }
+                _ => {}
+            },
+            ModalState::ConfirmDeleteBackup { backup_id } => match key.code {
+                KeyCode::Enter | KeyCode::Char('y' | 'Y' | 'e' | 'E') => {
+                    if self.update_status.is_running() {
+                        self.modal = ModalState::None;
+                        self.status_message =
+                            "Cannot delete backups while an update is running.".to_string();
+                    } else {
+                        let target_id = backup_id.clone();
+                        self.modal = ModalState::None;
+                        self.execute_delete_backup(&target_id);
+                    }
+                }
+                KeyCode::Esc | KeyCode::Char('n' | 'N' | 'h' | 'H') => {
+                    self.modal = ModalState::None;
+                    self.status_message = "Backup deletion cancelled.".to_string();
                 }
                 _ => {}
             },
@@ -805,6 +834,36 @@ impl App {
                     format!("[kguard] /boot restore failed: {err}"),
                 );
                 self.status_message = format!("Restore error: {err}");
+            }
+        }
+    }
+
+    pub fn open_delete_backup_modal(&mut self) {
+        let Some(target) = self.backups.get(self.selected_backup) else {
+            self.status_message = "No /boot backup selected to delete.".to_string();
+            return;
+        };
+        self.modal = ModalState::ConfirmDeleteBackup {
+            backup_id: target.id.clone(),
+        };
+    }
+
+    fn execute_delete_backup(&mut self, backup_id: &str) {
+        match delete_backup(&self.config, backup_id) {
+            Ok(()) => {
+                self.push_log(
+                    LogKind::System,
+                    format!("[kguard] Deleted /boot backup: {backup_id}"),
+                );
+                self.refresh_state();
+                self.status_message = format!("Deleted /boot backup: {backup_id}");
+            }
+            Err(err) => {
+                self.push_log(
+                    LogKind::Error,
+                    format!("[kguard] Failed to delete backup {backup_id}: {err}"),
+                );
+                self.status_message = format!("Delete error: {err}");
             }
         }
     }

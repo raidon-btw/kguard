@@ -46,7 +46,7 @@ where
 
     let config = match mock_root {
         Some(path) => KguardConfig::mock_in_tmp(path)?,
-        None => KguardConfig::system_default(),
+        None => KguardConfig::load_system_default()?,
     };
 
     Ok(CliAction::RunTui(Box::new(config)))
@@ -72,6 +72,7 @@ KEYBINDINGS:
     u                    Start guarded update (optional /boot backup + PTY pacman -Syu)
     R                    Restore selected /boot snapshot after SHA-256 verification
     v                    Verify SHA-256 integrity of the selected /boot snapshot
+    d                    Delete selected /boot snapshot (in Backups pane)
     ?                    Toggle keybindings help dialog
     q                    Quit application
 "

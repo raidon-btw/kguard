@@ -89,17 +89,6 @@ impl SafetyGuard {
             }
         }
 
-        if cfg!(test) {
-            for boot_sys in Self::PROTECTED_BOOT_DIRS {
-                if resolved_target.starts_with(Path::new(boot_sys)) {
-                    return Err(KguardError::ForbiddenSystemPath {
-                        path: resolved_target,
-                        reason: format!("writes to host {boot_sys} are disabled under test builds"),
-                    });
-                }
-            }
-        }
-
         match &config.privilege_mode {
             PrivilegeMode::DirectMock { sandbox_root } => {
                 let valid_sandbox = validate_tmp_sandbox_root(sandbox_root)?;
@@ -124,34 +113,45 @@ impl SafetyGuard {
                     });
                 }
             }
-            PrivilegeMode::Pkexec => match intent {
-                WriteIntent::BackupStore => {
-                    for boot_sys in Self::PROTECTED_BOOT_DIRS {
-                        if resolved_target.starts_with(Path::new(boot_sys)) {
+            PrivilegeMode::Pkexec => {
+                let resolved_boot = resolve_effective_path(&config.boot_dir)?;
+                match intent {
+                    WriteIntent::BackupStore => {
+                        for boot_sys in Self::PROTECTED_BOOT_DIRS {
+                            if resolved_target.starts_with(Path::new(boot_sys)) {
+                                return Err(KguardError::ForbiddenSystemPath {
+                                    path: resolved_target,
+                                    reason: format!(
+                                        "backup destination cannot reside inside {boot_sys}"
+                                    ),
+                                });
+                            }
+                        }
+                        if resolved_target.starts_with(&resolved_boot) {
                             return Err(KguardError::ForbiddenSystemPath {
                                 path: resolved_target,
                                 reason: format!(
-                                    "backup destination cannot reside inside {boot_sys}"
+                                    "backup destination cannot reside inside configured boot_dir ({})",
+                                    resolved_boot.display()
+                                ),
+                            });
+                        }
+                    }
+                    WriteIntent::BootRestoreTarget => {
+                        if resolved_target != resolved_boot
+                            && !is_strict_subpath_of(&resolved_target, &resolved_boot)
+                        {
+                            return Err(KguardError::ForbiddenSystemPath {
+                                path: resolved_target,
+                                reason: format!(
+                                    "restore target does not match configured boot_dir ({})",
+                                    resolved_boot.display()
                                 ),
                             });
                         }
                     }
                 }
-                WriteIntent::BootRestoreTarget => {
-                    let resolved_boot = resolve_effective_path(&config.boot_dir)?;
-                    if resolved_target != resolved_boot
-                        && !is_strict_subpath_of(&resolved_target, &resolved_boot)
-                    {
-                        return Err(KguardError::ForbiddenSystemPath {
-                            path: resolved_target,
-                            reason: format!(
-                                "restore target does not match configured boot_dir ({})",
-                                resolved_boot.display()
-                            ),
-                        });
-                    }
-                }
-            },
+            }
         }
 
         Ok(resolved_target)
@@ -262,12 +262,29 @@ mod tests {
             assert!(matches!(
                 SafetyGuard::assert_writable(
                     cfg,
-                    Path::new("/boot/vmlinuz-linux"),
-                    WriteIntent::BootRestoreTarget
+                    Path::new("/boot/backups"),
+                    WriteIntent::BackupStore
                 ),
                 Err(KguardError::ForbiddenSystemPath { .. })
             ));
         }
+
+        assert!(matches!(
+            SafetyGuard::assert_writable(
+                &mock_cfg,
+                Path::new("/boot/vmlinuz-linux"),
+                WriteIntent::BootRestoreTarget
+            ),
+            Err(KguardError::ForbiddenSystemPath { .. })
+        ));
+        assert!(matches!(
+            SafetyGuard::assert_writable(
+                &mock_cfg,
+                Path::new("/efi/EFI/Linux"),
+                WriteIntent::BootRestoreTarget
+            ),
+            Err(KguardError::ForbiddenSystemPath { .. })
+        ));
     }
 
     #[test]

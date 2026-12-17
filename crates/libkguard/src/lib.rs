@@ -16,12 +16,12 @@ pub mod recovery;
 pub mod stream;
 
 pub use audit::{run_system_audit, AuditReport};
-pub use config::{KguardConfig, PrivilegeMode};
+pub use config::{KguardConfig, PrivilegeMode, UserFileConfig};
 pub use error::{KguardError, Result};
 pub use privilege::{PrivilegedOp, SafetyGuard, WriteIntent};
 pub use recovery::{
-    create_boot_backup, list_backups, prune_old_backups, restore_boot_backup, verify_backup,
-    BackupManifest, RestoreOutcome,
+    create_boot_backup, delete_backup, list_backups, prune_old_backups, restore_boot_backup,
+    verify_backup, BackupManifest, RestoreOutcome,
 };
 pub use stream::{
     ConfirmLocale, DkmsFailureKind, DkmsFailureReport, PacmanPhase, PtyDimensions, PtySession,

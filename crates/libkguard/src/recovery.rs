@@ -2,9 +2,9 @@
 //! and FAT32 (`vfat`) `xattrs`/ownership-tolerant restore manager.
 
 use std::ffi::OsString;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Read;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -74,6 +74,34 @@ pub fn create_boot_backup(config: &KguardConfig, label: Option<&str>) -> Result<
     let archive_path = safe_snapshot_dir.join(BOOT_ARCHIVE_FILENAME);
     let safe_archive_path =
         SafetyGuard::assert_writable(config, &archive_path, WriteIntent::BackupStore)?;
+
+    // Pre-create the archive file as the unprivileged user with 0600 permissions so `pkexec tar -cf`
+    // writes into the user-owned inode, keeping it readable for SHA-256 verification even under root `umask 0077`.
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&safe_archive_path)
+        .map_err(|e| {
+            let _ = fs::remove_dir_all(&safe_snapshot_dir);
+            KguardError::io(
+                format!(
+                    "failed to pre-create backup archive {}",
+                    safe_archive_path.display()
+                ),
+                e,
+            )
+        })?;
+    fs::set_permissions(&safe_archive_path, fs::Permissions::from_mode(0o600)).map_err(|e| {
+        let _ = fs::remove_dir_all(&safe_snapshot_dir);
+        KguardError::io(
+            format!(
+                "failed to set 0600 permissions on {}",
+                safe_archive_path.display()
+            ),
+            e,
+        )
+    })?;
 
     let tar_args: Vec<OsString> = vec![
         OsString::from("--zstd"),
@@ -163,6 +191,10 @@ pub fn create_boot_backup(config: &KguardConfig, label: Option<&str>) -> Result<
             e,
         )
     })?;
+
+    if let Some(keep) = config.max_backups.filter(|&n| n > 0) {
+        let _ = prune_old_backups(config, keep)?;
+    }
 
     Ok(manifest)
 }
@@ -347,6 +379,20 @@ pub fn restore_boot_backup(config: &KguardConfig, backup_id: &str) -> Result<Res
         fat32_mode,
         tolerated_warnings,
     })
+}
+
+/// Deletes the snapshot directory identified by `backup_id` after `SafetyGuard` validation.
+pub fn delete_backup(config: &KguardConfig, backup_id: &str) -> Result<()> {
+    let snapshot_dir = resolve_snapshot_dir(config, backup_id)?;
+    let safe_dir = SafetyGuard::assert_writable(config, &snapshot_dir, WriteIntent::BackupStore)?;
+    if !safe_dir.exists() {
+        return Err(KguardError::io(
+            format!("backup snapshot does not exist: {}", safe_dir.display()),
+            std::io::Error::from(std::io::ErrorKind::NotFound),
+        ));
+    }
+    fs::remove_dir_all(&safe_dir)
+        .map_err(|e| KguardError::io(format!("failed to delete backup {}", safe_dir.display()), e))
 }
 
 /// Retains the `keep_latest` most recent snapshots and removes older snapshot directories.

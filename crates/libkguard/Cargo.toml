@@ -10,6 +10,7 @@ authors.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+toml.workspace = true
 sha2.workspace = true
 regex-lite.workspace = true
 rustix.workspace = true

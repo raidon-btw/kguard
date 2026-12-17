@@ -352,3 +352,75 @@ fn pure_tty_detection_and_cooked_mode_suspend_hook_fire_on_backup_and_restore() 
     app.handle_key_event_with(key(KeyCode::Enter), &mut suspender);
     assert_eq!(suspender.calls, 2);
 }
+
+#[test]
+fn test_backend_delete_backup_flow_and_active_update_guard() {
+    use libkguard::PacmanPhase;
+
+    let (_tmp, cfg) = setup_tui_mock_env();
+    let mut app = App::new(cfg).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(125, 34)).unwrap();
+
+    // Create two backups via `[b]` -> `Enter`
+    for _ in 0..2 {
+        app.handle_key_event(key(KeyCode::Char('b')));
+        app.handle_key_event(key(KeyCode::Enter));
+    }
+    assert_eq!(app.backups.len(), 2);
+
+    // Focus `Backups` pane (`Matrix` -> `Findings` -> `Backups`)
+    app.handle_key_event(key(KeyCode::Tab));
+    app.handle_key_event(key(KeyCode::Tab));
+    assert_eq!(app.focus, FocusPane::Backups);
+
+    terminal.draw(|f| ui::render(f, &app)).unwrap();
+    let backups_screen = buffer_to_string(&terminal);
+    assert!(backups_screen.contains("d:Delete"));
+
+    // Pressing `d` while an update is running must be blocked
+    app.handle_stream_event(StreamEvent::PhaseChanged(PacmanPhase::InstallingPackages));
+    app.handle_key_event(key(KeyCode::Char('d')));
+    assert_eq!(app.modal, ModalState::None);
+    assert_eq!(app.backups.len(), 2);
+
+    // Finish update so deletion becomes allowed
+    app.handle_stream_event(StreamEvent::ProcessExited {
+        exit_code: Some(0),
+        success: true,
+        had_dkms_error: false,
+        had_initramfs_error: false,
+    });
+
+    // Open `[d]` delete confirmation modal and verify rendering
+    let target_to_delete = app.backups[0].id.clone();
+    app.handle_key_event(key(KeyCode::Char('d')));
+    assert_eq!(
+        app.modal,
+        ModalState::ConfirmDeleteBackup {
+            backup_id: target_to_delete.clone()
+        }
+    );
+
+    terminal.draw(|f| ui::render(f, &app)).unwrap();
+    let modal_screen = buffer_to_string(&terminal);
+    assert!(modal_screen.contains("[d] Delete /boot Backup"));
+    assert!(modal_screen.contains(&target_to_delete));
+
+    // Cancel with `n` first
+    app.handle_key_event(key(KeyCode::Char('n')));
+    assert_eq!(app.modal, ModalState::None);
+    assert_eq!(app.backups.len(), 2);
+
+    // Re-open with `d` and confirm with `Enter`
+    app.handle_key_event(key(KeyCode::Char('d')));
+    app.handle_key_event(key(KeyCode::Enter));
+    assert_eq!(app.modal, ModalState::None);
+    assert_eq!(app.backups.len(), 1);
+    assert_ne!(app.backups[0].id, target_to_delete);
+
+    // Verify `[?]` Help dialog includes the `d (in Backups)` shortcut
+    app.handle_key_event(key(KeyCode::Char('?')));
+    terminal.draw(|f| ui::render(f, &app)).unwrap();
+    let help_screen = buffer_to_string(&terminal);
+    assert!(help_screen.contains("d (in Backups)"));
+}

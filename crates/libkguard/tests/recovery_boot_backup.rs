@@ -5,8 +5,8 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
 use libkguard::{
-    create_boot_backup, list_backups, prune_old_backups, restore_boot_backup, verify_backup,
-    KguardConfig, KguardError,
+    create_boot_backup, delete_backup, list_backups, prune_old_backups, restore_boot_backup,
+    verify_backup, KguardConfig, KguardError,
 };
 
 fn setup_mock_boot_env() -> (tempfile::TempDir, KguardConfig) {
@@ -71,8 +71,14 @@ fn backup_and_restore_preserves_0600_initramfs_permissions_and_sha256() {
     let root_mode = fs::metadata(&cfg.backup_dir).unwrap().permissions().mode() & 0o777;
     let snap_dir = cfg.backup_dir.join(&manifest.id);
     let snap_mode = fs::metadata(&snap_dir).unwrap().permissions().mode() & 0o777;
+    let archive_mode = fs::metadata(snap_dir.join(&manifest.archive_filename))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
     assert_eq!(root_mode, 0o700);
     assert_eq!(snap_mode, 0o700);
+    assert_eq!(archive_mode, 0o600);
 
     let verified = verify_backup(&cfg, &manifest.id).expect("SHA-256 verification must pass");
     assert_eq!(verified.sha256, manifest.sha256);
@@ -225,4 +231,73 @@ fn list_and_prune_backups_keeps_most_recent_snapshots() {
     assert!(remaining.iter().any(|m| m.id == b3.id));
     assert!(remaining.iter().any(|m| m.id == b2.id));
     assert!(!remaining.iter().any(|m| m.id == b1.id));
+}
+
+#[test]
+fn precreated_0600_archive_survives_strict_umask_0077_and_max_backups_auto_prunes() {
+    let (tmp, mut cfg) = setup_mock_boot_env();
+
+    // Wrapper verifies `boot.tar.zst` was pre-created with 0600 mode before `tar` runs under `umask 0077`.
+    let wrapper = tmp.path().join("umask0077-tar.sh");
+    fs::write(
+        &wrapper,
+        "#!/bin/sh\n\
+         umask 0077\n\
+         archive=\"$5\"\n\
+         if [ ! -f \"$archive\" ]; then\n\
+             echo 'expected pre-created archive file' >&2\n\
+             exit 91\n\
+         fi\n\
+         mode=$(stat -c '%a' \"$archive\")\n\
+         if [ \"$mode\" != '600' ]; then\n\
+             echo \"expected 600 mode, got $mode\" >&2\n\
+             exit 92\n\
+         fi\n\
+         exec /usr/bin/tar \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+    cfg.tar_bin = wrapper;
+    cfg.max_backups = Some(2);
+
+    let b1 = create_boot_backup(&cfg, Some("s1")).unwrap();
+    let b2 = create_boot_backup(&cfg, Some("s2")).unwrap();
+    let b3 = create_boot_backup(&cfg, Some("s3")).unwrap();
+    let b4 = create_boot_backup(&cfg, Some("s4")).unwrap();
+
+    let retained = list_backups(&cfg).unwrap();
+    assert_eq!(retained.len(), 2);
+    assert!(retained.iter().any(|m| m.id == b4.id));
+    assert!(retained.iter().any(|m| m.id == b3.id));
+    assert!(!retained.iter().any(|m| m.id == b2.id));
+    assert!(!retained.iter().any(|m| m.id == b1.id));
+}
+
+#[test]
+fn delete_backup_removes_snapshot_and_rejects_traversal_or_missing_ids() {
+    let (_tmp, cfg) = setup_mock_boot_env();
+
+    let b1 = create_boot_backup(&cfg, Some("keep")).unwrap();
+    let b2 = create_boot_backup(&cfg, Some("remove")).unwrap();
+    assert_eq!(list_backups(&cfg).unwrap().len(), 2);
+
+    delete_backup(&cfg, &b2.id).expect("delete_backup should remove target snapshot");
+    assert!(!cfg.backup_dir.join(&b2.id).exists());
+
+    let remaining = list_backups(&cfg).unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, b1.id);
+
+    // Deleting an already-removed ID returns Io(NotFound)
+    assert!(matches!(
+        delete_backup(&cfg, &b2.id),
+        Err(KguardError::Io { .. })
+    ));
+
+    // Path traversal IDs are rejected before touching disk
+    assert!(matches!(
+        delete_backup(&cfg, "../boot"),
+        Err(KguardError::ParseError(_))
+    ));
 }

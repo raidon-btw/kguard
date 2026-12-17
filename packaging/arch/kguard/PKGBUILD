@@ -1,6 +1,6 @@
 # Maintainer: raidon-btw <369856945+raidon-btw@users.noreply.github.com>
 pkgname=kguard
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="Arch Linux kernel, DKMS, and /boot update guard"
 arch=('x86_64')
@@ -14,7 +14,7 @@ optdepends=(
 )
 options=('!lto' '!debug')
 source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
-sha256sums=('30e9a924023b393bca22f0b2bb0963e49edf1247a8a51e0240e78eb45283f73b')
+sha256sums=('1ffe539b23bb12430bde682f4d682407166092bfe0b514acf963d1c1b631f8f1')
 
 prepare() {
     cd "${pkgname}-${pkgver}"

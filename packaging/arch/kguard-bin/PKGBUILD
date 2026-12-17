@@ -1,6 +1,6 @@
 # Maintainer: raidon-btw <369856945+raidon-btw@users.noreply.github.com>
 pkgname=kguard-bin
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="Arch Linux kernel, DKMS, and /boot update guard (prebuilt binary)"
 arch=('x86_64')
@@ -15,7 +15,7 @@ provides=('kguard')
 conflicts=('kguard')
 options=('!debug')
 source=("${pkgname}-${pkgver}.tar.gz::${url}/releases/download/v${pkgver}/kguard-v${pkgver}-x86_64-linux.tar.gz")
-sha256sums=('e7f60354cd5ae52a2d07101617529af67342702a63bc4556eda55fc1fbf0b1b7')
+sha256sums=('3383547b75d217152a1ac6aa470912053b714c8900f7da7e84e2a6d047c9a034')
 
 package() {
     install -Dm755 "${srcdir}/kguard" "${pkgdir}/usr/bin/kguard"

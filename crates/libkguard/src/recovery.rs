@@ -359,6 +359,7 @@ pub fn restore_boot_backup(config: &KguardConfig, backup_id: &str) -> Result<Res
     } else {
         let exit_code = output.status.code();
         let is_pkexec_deny = matches!(config.privilege_mode, crate::config::PrivilegeMode::Pkexec)
+            && !rustix::process::geteuid().is_root()
             && matches!(exit_code, Some(126 | 127));
 
         if fat32_mode && !is_pkexec_deny && is_only_fat32_metadata_warnings(&stderr_text) {

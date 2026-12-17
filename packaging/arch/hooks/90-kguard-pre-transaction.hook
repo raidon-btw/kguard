@@ -1,0 +1,27 @@
+# Optional pacman pre-transaction hook for automatic /boot snapshots via kguard.
+#
+# Installation:
+#   sudo install -Dm644 packaging/arch/hooks/90-kguard-pre-transaction.hook \
+#       /etc/pacman.d/hooks/90-kguard-pre-transaction.hook
+#
+# Recommended system-wide configuration (/etc/kguard/config.toml):
+#   boot_dir = "/boot"
+#   backup_dir = "/var/cache/kguard/backups"
+#   max_backups = 5
+
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = linux
+Target = linux-*
+Target = dkms
+Target = mkinitcpio
+Target = nvidia*
+
+[Action]
+Description = Creating pre-transaction /boot snapshot with kguard...
+When = PreTransaction
+Exec = /usr/bin/kguard backup
+# Uncomment AbortOnFail to abort the pacman transaction if /boot backup fails:
+# AbortOnFail

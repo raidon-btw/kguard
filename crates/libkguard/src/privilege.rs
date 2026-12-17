@@ -166,15 +166,36 @@ pub fn ensure_unprivileged_user() -> Result<()> {
     Ok(())
 }
 
-/// Constructs a command specification wrapped with `pkexec` in production mode
-/// or invoked directly when operating inside a `/tmp` sandbox.
+/// Constructs a command specification wrapped with `pkexec` when unprivileged in production mode,
+/// or invoked directly when already running as `root` (e.g. inside an ALPM hook) or in a `/tmp` sandbox.
 pub fn build_privileged_command(
     config: &KguardConfig,
     op: PrivilegedOp,
     target_binary: &Path,
     target_args: &[OsString],
 ) -> Result<CommandSpec> {
+    build_privileged_command_with_euid(
+        config,
+        op,
+        target_binary,
+        target_args,
+        rustix::process::geteuid().is_root(),
+    )
+}
+
+pub(crate) fn build_privileged_command_with_euid(
+    config: &KguardConfig,
+    op: PrivilegedOp,
+    target_binary: &Path,
+    target_args: &[OsString],
+    is_euid_root: bool,
+) -> Result<CommandSpec> {
     match &config.privilege_mode {
+        PrivilegeMode::Pkexec if is_euid_root => Ok(CommandSpec {
+            op,
+            program: target_binary.to_path_buf(),
+            args: target_args.to_vec(),
+        }),
         PrivilegeMode::Pkexec => {
             let mut args = Vec::with_capacity(1 + target_args.len());
             args.push(target_binary.as_os_str().to_os_string());
@@ -196,7 +217,8 @@ pub fn build_privileged_command(
     }
 }
 
-/// Interprets process exit codes, distinguishing `pkexec` authorization errors (`126`/`127`).
+/// Interprets process exit codes, distinguishing `pkexec` authorization errors (`126`/`127`)
+/// when `pkexec` was actually used (`!geteuid().is_root()`).
 pub fn check_privileged_exit(
     config: &KguardConfig,
     op: PrivilegedOp,
@@ -209,7 +231,9 @@ pub fn check_privileged_exit(
     }
 
     let code = status.code();
-    if matches!(config.privilege_mode, PrivilegeMode::Pkexec) && matches!(code, Some(126 | 127)) {
+    let used_pkexec = matches!(config.privilege_mode, PrivilegeMode::Pkexec)
+        && !rustix::process::geteuid().is_root();
+    if used_pkexec && matches!(code, Some(126 | 127)) {
         return Err(KguardError::PrivilegeEscalationFailed {
             op: op.as_str().to_string(),
             exit_code: code,
@@ -322,19 +346,35 @@ mod tests {
     }
 
     #[test]
-    fn build_privileged_command_respects_privilege_mode_without_shell() {
+    fn build_privileged_command_respects_privilege_mode_and_root_euid_without_shell() {
         let prod_cfg = KguardConfig::system_default();
-        let spec = build_privileged_command(
+        let spec = build_privileged_command_with_euid(
             &prod_cfg,
             PrivilegedOp::PacmanTransaction,
             Path::new("/usr/bin/pacman"),
             &[OsString::from("-Syu")],
+            false,
         )
         .unwrap();
         assert_eq!(spec.program, PathBuf::from("pkexec"));
         assert_eq!(
             spec.args,
             vec![OsString::from("/usr/bin/pacman"), OsString::from("-Syu")]
+        );
+
+        // When running as UID 0 (e.g. inside an ALPM hook), tar runs directly without pkexec
+        let root_spec = build_privileged_command_with_euid(
+            &prod_cfg,
+            PrivilegedOp::BootBackup,
+            Path::new("tar"),
+            &[OsString::from("-cf"), OsString::from("boot.tar.zst")],
+            true,
+        )
+        .unwrap();
+        assert_eq!(root_spec.program, PathBuf::from("tar"));
+        assert_eq!(
+            root_spec.args,
+            vec![OsString::from("-cf"), OsString::from("boot.tar.zst")]
         );
 
         let tmp = make_tmp_dir();

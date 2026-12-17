@@ -18,8 +18,7 @@ pub enum PrivilegeMode {
     DirectMock { sandbox_root: PathBuf },
 }
 
-/// Optional user overrides loaded from `$XDG_CONFIG_HOME/kguard/config.toml`
-/// (or `~/.config/kguard/config.toml`).
+/// Optional user or system-wide overrides loaded from `config.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UserFileConfig {
@@ -27,6 +26,9 @@ pub struct UserFileConfig {
     pub backup_dir: Option<PathBuf>,
     pub max_backups: Option<usize>,
 }
+
+/// System-wide configuration file path used by root / ALPM hooks when no user config exists.
+pub const SYSTEM_CONFIG_PATH: &str = "/etc/kguard/config.toml";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KguardConfig {
@@ -66,21 +68,41 @@ impl KguardConfig {
         }
     }
 
-    /// Resolves `$XDG_CONFIG_HOME/kguard/config.toml` (falling back to `~/.config/kguard/config.toml`).
-    pub fn default_config_file_path() -> Option<PathBuf> {
-        resolve_user_config_path(
+    /// Ordered configuration search candidates:
+    /// 1) `$XDG_CONFIG_HOME/kguard/config.toml`
+    /// 2) `$HOME/.config/kguard/config.toml`
+    /// 3) `/etc/kguard/config.toml`
+    pub fn default_config_search_paths() -> Vec<PathBuf> {
+        candidate_config_paths(
             env::var_os("XDG_CONFIG_HOME").as_deref(),
             env::var_os("HOME").as_deref(),
+            Path::new(SYSTEM_CONFIG_PATH),
         )
     }
 
-    /// Loads [`Self::system_default()`] and applies overrides from the user's XDG `config.toml`
-    /// if the file exists. Missing config files silently return default settings.
+    /// Loads [`Self::system_default()`] overlaid with the first existing config file in
+    /// [`Self::default_config_search_paths()`]. Missing files fall back to built-in defaults.
     pub fn load_system_default() -> Result<Self> {
-        match Self::default_config_file_path() {
-            Some(path) => Self::load_from_file(path),
-            None => Ok(Self::system_default()),
+        let candidates = Self::default_config_search_paths();
+        Self::load_from_search_paths(&candidates)
+    }
+
+    /// Evaluates `candidates` in priority order, loading the first file that exists on disk.
+    /// If none of the candidate files exist, returns [`Self::system_default()`].
+    pub fn load_from_search_paths(candidates: &[PathBuf]) -> Result<Self> {
+        for candidate in candidates {
+            match fs::metadata(candidate) {
+                Ok(_) => return Self::load_from_file(candidate),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(KguardError::io(
+                        format!("failed to access config file {}", candidate.display()),
+                        err,
+                    ));
+                }
+            }
         }
+        Ok(Self::system_default())
     }
 
     /// Loads [`Self::system_default()`] overlaid with TOML settings from `path`.
@@ -100,13 +122,39 @@ impl KguardConfig {
             }
         };
 
-        let overrides: UserFileConfig = toml::from_str(&raw).map_err(|e| {
-            KguardError::ParseError(format!("invalid config file ({}): {e}", path.display()))
-        })?;
-
+        let overrides = Self::parse_toml_overrides(&raw, path)?;
         let home_env = env::var_os("HOME");
         cfg.apply_user_overrides(overrides, home_env.as_deref())?;
         Ok(cfg)
+    }
+
+    /// Loads an explicit `--config <PATH>` file, failing if the file does not exist.
+    /// When `self` is in [`PrivilegeMode::DirectMock`], path overrides are confined inside
+    /// the `/tmp` sandbox root so host directories are never targeted.
+    pub fn apply_explicit_config_file(&mut self, path: impl AsRef<Path>) -> Result<()> {
+        let path = path.as_ref();
+        let raw = fs::read_to_string(path).map_err(|e| {
+            KguardError::io(format!("failed to read config file {}", path.display()), e)
+        })?;
+        let overrides = Self::parse_toml_overrides(&raw, path)?;
+
+        match &self.privilege_mode {
+            PrivilegeMode::DirectMock { sandbox_root } => {
+                let sandbox = validate_tmp_sandbox_root(sandbox_root)?;
+                self.apply_sandboxed_overrides(overrides, &sandbox)?;
+            }
+            PrivilegeMode::Pkexec => {
+                let home_env = env::var_os("HOME");
+                self.apply_user_overrides(overrides, home_env.as_deref())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_toml_overrides(raw: &str, path: &Path) -> Result<UserFileConfig> {
+        toml::from_str(raw).map_err(|e| {
+            KguardError::ParseError(format!("invalid config file ({}): {e}", path.display()))
+        })
     }
 
     fn apply_user_overrides(
@@ -140,6 +188,23 @@ impl KguardConfig {
             self.max_backups = overrides.max_backups;
         }
 
+        Ok(())
+    }
+
+    fn apply_sandboxed_overrides(
+        &mut self,
+        overrides: UserFileConfig,
+        sandbox_root: &Path,
+    ) -> Result<()> {
+        if let Some(raw_boot) = overrides.boot_dir {
+            self.boot_dir = confine_override_to_sandbox(&raw_boot, "boot_dir", sandbox_root)?;
+        }
+        if let Some(raw_backup) = overrides.backup_dir {
+            self.backup_dir = confine_override_to_sandbox(&raw_backup, "backup_dir", sandbox_root)?;
+        }
+        if overrides.max_backups.is_some() {
+            self.max_backups = overrides.max_backups;
+        }
         Ok(())
     }
 
@@ -186,17 +251,56 @@ impl Default for KguardConfig {
     }
 }
 
-pub(crate) fn resolve_user_config_path(
+pub(crate) fn candidate_config_paths(
     xdg_config_home: Option<&OsStr>,
     home: Option<&OsStr>,
-) -> Option<PathBuf> {
+    system_config_path: &Path,
+) -> Vec<PathBuf> {
+    let mut out = Vec::with_capacity(3);
     if let Some(xdg) = xdg_config_home.filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(xdg).join("kguard/config.toml"));
+        out.push(PathBuf::from(xdg).join("kguard/config.toml"));
     }
     if let Some(h) = home.filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(h).join(".config/kguard/config.toml"));
+        let home_cfg = PathBuf::from(h).join(".config/kguard/config.toml");
+        if !out.contains(&home_cfg) {
+            out.push(home_cfg);
+        }
     }
-    None
+    if !out.iter().any(|p| p == system_config_path) {
+        out.push(system_config_path.to_path_buf());
+    }
+    out
+}
+
+fn confine_override_to_sandbox(
+    raw_path: &Path,
+    field_name: &str,
+    sandbox_root: &Path,
+) -> Result<PathBuf> {
+    if raw_path.as_os_str().is_empty() || !raw_path.is_absolute() {
+        return Err(KguardError::ParseError(format!(
+            "{field_name} in config.toml must be an absolute path, got `{}`",
+            raw_path.display()
+        )));
+    }
+    let normalized = normalize_lexical_path(raw_path);
+    let candidate = if is_strict_subpath_of(&normalized, sandbox_root) {
+        normalized
+    } else {
+        let rel = normalized.strip_prefix("/").unwrap_or(&normalized);
+        sandbox_root.join(rel)
+    };
+    let resolved = resolve_effective_path(&candidate)?;
+    if !is_strict_subpath_of(&resolved, sandbox_root) {
+        return Err(KguardError::ForbiddenSystemPath {
+            path: resolved,
+            reason: format!(
+                "{field_name} must remain inside mock sandbox {}",
+                sandbox_root.display()
+            ),
+        });
+    }
+    Ok(resolved)
 }
 
 fn expand_tilde_path(path: &Path, home_dir: Option<&OsStr>) -> PathBuf {
@@ -528,15 +632,43 @@ mod tests {
             Err(KguardError::ParseError(_))
         ));
 
-        // XDG vs HOME config resolution helper
+        // XDG -> HOME -> /etc priority search order
+        let etc_path = Path::new("/etc/kguard/config.toml");
         assert_eq!(
-            resolve_user_config_path(Some(OsStr::new("/custom/xdg")), Some(OsStr::new("/home/u"))),
-            Some(PathBuf::from("/custom/xdg/kguard/config.toml"))
+            candidate_config_paths(
+                Some(OsStr::new("/custom/xdg")),
+                Some(OsStr::new("/home/u")),
+                etc_path
+            ),
+            vec![
+                PathBuf::from("/custom/xdg/kguard/config.toml"),
+                PathBuf::from("/home/u/.config/kguard/config.toml"),
+                PathBuf::from("/etc/kguard/config.toml"),
+            ]
         );
+        // Deduplicates when XDG_CONFIG_HOME equals $HOME/.config
         assert_eq!(
-            resolve_user_config_path(Some(OsStr::new("")), Some(OsStr::new("/home/u"))),
-            Some(PathBuf::from("/home/u/.config/kguard/config.toml"))
+            candidate_config_paths(
+                Some(OsStr::new("/home/u/.config")),
+                Some(OsStr::new("/home/u")),
+                etc_path
+            ),
+            vec![
+                PathBuf::from("/home/u/.config/kguard/config.toml"),
+                PathBuf::from("/etc/kguard/config.toml"),
+            ]
         );
+
+        // Falls through missing XDG and HOME configs to /etc fallback
+        let mock_etc = tmp.path().join("etc-kguard.toml");
+        fs::write(&mock_etc, "max_backups = 7\n").unwrap();
+        let search_chain = vec![
+            tmp.path().join("missing-xdg.toml"),
+            tmp.path().join("missing-home.toml"),
+            mock_etc,
+        ];
+        let from_etc = KguardConfig::load_from_search_paths(&search_chain).unwrap();
+        assert_eq!(from_etc.max_backups, Some(7));
     }
 
     #[test]

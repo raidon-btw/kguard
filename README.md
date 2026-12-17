@@ -10,21 +10,23 @@ Kernel upgrades on these setups commonly fail when a matching `*-headers` packag
 
 ## What It Does
 
-- **Kernel and DKMS Audit**: Reads `/usr/lib/modules`, `/var/lib/dkms`, `/usr/src`, and `/proc/sys/kernel/osrelease` as an unprivileged user. Detects missing or dangling `build` header trees, partial submodule installs, leftover `make.log` build failures, broken `source` symlinks, unmounted `/boot` directories, stale `db.lck` files, and running-kernel drift (reboot pending).
-- **Pre-Update `/boot` Snapshots**: Archives `/boot` to `$XDG_DATA_HOME/kguard/backups/<id>/boot.tar.zst` (`0700` directory mode) using `pkexec tar --zstd`, records a `manifest.json` with a pure-Rust SHA-256 digest, and verifies the digest before any restore. Tolerates non-fatal `xattrs` and ownership warnings when restoring onto FAT32 (`vfat`) EFI System Partitions while preserving `0600` initramfs permissions on POSIX filesystems.
+- **Kernel and DKMS Audit**: Reads `/usr/lib/modules`, `/var/lib/dkms`, `/usr/src`, and `/proc/sys/kernel/osrelease` as an unprivileged user. Detects missing or dangling `build` header trees, partial submodule installs, leftover `make.log` build failures, broken `source` symlinks, unmounted boot directories, stale `db.lck` files, and running-kernel drift (reboot pending).
+- **Pre-Update `/boot` (or `/efi`) Snapshots**: Archives the configured `boot_dir` to `$XDG_DATA_HOME/kguard/backups/<id>/boot.tar.zst` (`0700` directory mode) using `tar --zstd`, pre-creating user-owned `0600` archive files so SHA-256 verification works reliably even under strict root `umask 0077`. Supports automatic `max_backups` retention pruning, interactive `[d]` snapshot deletion in the TUI, and FAT32 (`vfat`) `xattrs`/ownership warning tolerance during restore.
 - **PTY `pacman` Stream Monitor**: Allocates a Linux PTY via `rustix` (`linux_raw` syscalls, no `libalpm` or C FFI bindings), forwards `[Y/n]` (and Turkish-locale `[E/h]`) confirmations as well as masked pure-TTY `pkexec` password prompts (`AUTHENTICATING FOR` / `Password:`), and parses DKMS and `mkinitcpio` hook output in real time.
+- **TOML Configuration (`config.toml`)**: Loads optional user or system-wide overrides (`boot_dir`, `backup_dir`, `max_backups`) from `$XDG_CONFIG_HOME/kguard/config.toml`, `~/.config/kguard/config.toml`, `/etc/kguard/config.toml`, or `--config <PATH>`.
+- **Headless CLI & ALPM Hook**: Provides `kguard audit`, `kguard backup`, and `kguard verify` subcommands with `--json` output and deterministic exit codes (`0`, `1`, `2`) for shell scripts and `pacman` `PreTransaction` hooks.
 
 ## Workspace Layout
 
 - `crates/libkguard`: Core library implementing configurable paths and path write guards (`config`, `privilege`), kernel/DKMS matrix inspection and `0-100` risk scoring (`audit`), `/boot` backup and restore (`recovery`), and PTY stream parsing (`stream`).
-- `crates/kguard-tui`: `ratatui` + `crossterm` terminal interface (`kguard` binary) with raw-mode panic-hook cleanup.
+- `crates/kguard-tui`: `ratatui` + `crossterm` terminal interface and headless CLI runner (`kguard` binary) with raw-mode panic-hook cleanup.
 
 ## Requirements
 
 - Arch Linux (or Arch-based system using `pacman`, `dkms`, and `mkinitcpio`)
 - GNU `tar` with `zstd` support
-- `polkit` (`pkexec`) for privilege escalation during `/boot` backup/restore and `pacman` execution
-- Must be launched as a normal unprivileged user (`euid != 0`)
+- `polkit` (`pkexec`) for privilege escalation when running as an unprivileged user
+- Interactive TUI must be started as an unprivileged user (`euid != 0`); headless CLI subcommands can run either unprivileged or directly as `root` inside ALPM hooks
 
 ## Build and Usage
 
@@ -58,6 +60,63 @@ cd kguard/packaging/arch/kguard-bin
 makepkg -si
 ```
 
+## Configuration
+
+`kguard` searches for an optional TOML configuration file in the following order (unless `--config <PATH>` is passed explicitly, or `--mock-root` is used without `--config`):
+
+1. `$XDG_CONFIG_HOME/kguard/config.toml`
+2. `$HOME/.config/kguard/config.toml`
+3. `/etc/kguard/config.toml`
+4. Built-in defaults
+
+Example `config.toml` (unknown keys are rejected):
+
+```toml
+# Optional: override `/boot` (for example `/efi` when ESP is mounted separately)
+boot_dir = "/boot"
+
+# Optional: override snapshot storage directory
+backup_dir = "/var/cache/kguard/backups"
+
+# Optional: keep only the N newest snapshots after each backup
+max_backups = 5
+```
+
+## Headless CLI & ALPM Hook
+
+When invoked with a subcommand, `kguard` runs non-interactively without starting the TUI:
+
+```bash
+# Run kernel-header and DKMS audit (human-readable table or JSON)
+kguard audit
+kguard audit --json --fail-on high
+
+# Create a /boot snapshot (applies max_backups pruning if configured)
+kguard backup
+kguard backup --json
+
+# Verify SHA-256 integrity of the latest snapshot or a specific BACKUP_ID
+kguard verify
+kguard verify 20261217_184800_000_cli --json
+```
+
+Exit codes:
+
+- `0`: Operation succeeded (and for `audit`, risk level is below `--fail-on`).
+- `1`: Runtime, CLI parse, missing snapshot, or SHA-256 integrity error.
+- `2`: `kguard audit` risk level meets or exceeds `--fail-on <low|medium|high|critical>`.
+
+### Optional `pacman` Pre-Transaction Hook
+
+To create an automatic `/boot` snapshot before `pacman` installs or upgrades `linux`, `linux-*`, `dkms`, `mkinitcpio`, or `nvidia*` packages:
+
+```bash
+sudo install -Dm644 packaging/arch/hooks/90-kguard-pre-transaction.hook \
+    /etc/pacman.d/hooks/90-kguard-pre-transaction.hook
+```
+
+When running inside `pacman` (`UID 0`), `kguard backup` invokes `tar` directly without `pkexec` and reads `/etc/kguard/config.toml` if present. Uncomment `AbortOnFail` in the hook file if you want `pacman` to abort when a backup fails.
+
 ## Keybindings
 
 | Key | Action |
@@ -69,6 +128,7 @@ makepkg -si
 | `u` | Run guarded update (optional pre-update `/boot` snapshot + `pkexec pacman -Syu` in PTY) |
 | `R` | Verify SHA-256 digest and restore the selected `/boot` snapshot |
 | `v` | Verify SHA-256 integrity of the selected `/boot` snapshot without restoring |
+| `d` | Delete the selected `/boot` snapshot (when `/boot` Backups pane is focused) |
 | `f` | Toggle auto-scroll in the live PTY log pane |
 | `?` | Show or close keyboard shortcuts dialog |
 | `q` | Quit (disabled while an active `pacman` transaction is running) |
@@ -83,11 +143,9 @@ cargo test --workspace
 
 ## Limitations
 
-- **Scope of `/boot` restore**: Restoring a `/boot` snapshot recovers kernel images (`vmlinuz-*`), initramfs archives, and bootloader configs inside `/boot`, allowing an existing fallback kernel (such as `linux-lts`) or previous boot entry to boot cleanly. It does not roll back `/usr/lib/modules/<release>` or the `pacman` package database; if the upgraded kernel package itself removed old `/usr/lib/modules` files and no secondary kernel is installed, downgrading the kernel package from `/var/cache/pacman/pkg/` (`pacman -U`) is still required.
-- **Separate `/efi` mounts**: Only the configured `boot_dir` (default `/boot`) is archived. Setups that mount the EFI System Partition at `/efi` and place Unified Kernel Images (UKIs) outside `/boot` are not covered by the default `/boot` snapshot path.
-- **Standard `pacman` transactions only**: `kguard` runs `pacman -Syu` rather than AUR wrappers (`paru`, `yay`). Out-of-tree AUR packages such as `nvidia-580xx-dkms` must already be installed so `pacman`'s `dkms` ALPM hooks trigger rebuilds during kernel upgrades.
-- **Hook output matching**: Live error detection matches diagnostic lines from `pacman`, `dkms`, Arch's `libalpm` DKMS hook, `mkinitcpio`, and `polkit`. Non-standard initramfs generators (`dracut`, `booster`) or heavily customized wrapper hooks may produce failure messages that are logged in the PTY pane without triggering the structured initramfs alert banner.
-- **Backup file ownership under strict root umask**: Snapshots are written by `pkexec tar` into `$XDG_DATA_HOME/kguard/backups/<id>/` (`0700`). If the root account is configured with `umask 0077`, the resulting archive may not be readable by the unprivileged TUI process during SHA-256 calculation.
+- **Scope of `/boot` restore**: Restoring a snapshot recovers kernel images (`vmlinuz-*`), initramfs archives, and bootloader configs inside the configured `boot_dir`, allowing an existing fallback kernel (such as `linux-lts`) or previous boot entry to boot cleanly. It does not roll back `/usr/lib/modules/<release>` or the `pacman` package database; if the upgraded kernel package itself removed old `/usr/lib/modules` files and no secondary kernel is installed, downgrading the kernel package from `/var/cache/pacman/pkg/` (`pacman -U`) is still required.
+- **Standard `pacman` transactions only**: The TUI update workflow runs `pacman -Syu` rather than AUR wrappers (`paru`, `yay`). Out-of-tree AUR packages such as `nvidia-580xx-dkms` must already be installed so `pacman`'s `dkms` ALPM hooks trigger rebuilds during kernel upgrades.
+- **Hook output matching**: Live PTY error detection matches diagnostic lines from `pacman`, `dkms`, Arch's `libalpm` DKMS hook, `mkinitcpio`, and `polkit`. Non-standard initramfs generators (`dracut`, `booster`) or heavily customized wrapper hooks may produce failure messages that are logged in the PTY pane without triggering the structured initramfs alert banner.
 
 ## License
 
